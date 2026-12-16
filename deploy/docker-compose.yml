@@ -1,0 +1,21 @@
+# Help desk API + UI. Expects the LLM gateway (github.com/adithyasekhar/llm-gateway) and the RAG service
+# (github.com/adithyasekhar/rag-hybrid-search) running on the host.
+services:
+  api:
+    build: ..
+    environment:
+      GATEWAY_URL: http://host.docker.internal:8080
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY}
+      RAG_URL: http://host.docker.internal:8000
+    volumes: ["helpdesk-data:/data"]
+    ports: ["8100:8100"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  ui:
+    build: ..
+    command: ["streamlit", "run", "ui/app.py", "--server.port", "8501", "--server.headless", "true"]
+    environment:
+      API_URL: http://api:8100
+    ports: ["8501:8501"]
+    depends_on: [api]
+volumes:
+  helpdesk-data:
