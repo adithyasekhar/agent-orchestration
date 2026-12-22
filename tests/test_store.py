@@ -9,7 +9,7 @@ from moto import mock_aws
 from conftest import TODAY, FakeHandbook, ScriptedLLM
 from orchestrator.api import create_app
 from orchestrator.auth import DevAuth
-from orchestrator.db import AppDB, InsufficientBalance
+from orchestrator.db import AppDB, InsufficientBalance, OverlappingLeave
 from orchestrator.dynamo_store import DynamoStore
 from orchestrator.graph import HelpDesk
 
@@ -45,6 +45,22 @@ def aws(monkeypatch):
         yield boto3.client("dynamodb", region_name=REGION)
 
 
+class AtomicCalls:
+    """Real DynamoDB runs each call atomically; moto doesn't when threads overlap inside one. This makes single calls
+    atomic and leaves the order of calls from different threads as random as it really is."""
+
+    def __init__(self, client):
+        self._client, self._lock = client, threading.Lock()
+
+    def __getattr__(self, name):
+        method = getattr(self._client, name)
+
+        def call(**kw):
+            with self._lock:
+                return method(**kw)
+        return call
+
+
 @pytest.fixture(params=["sqlite", "dynamodb"])
 def store(request):
     if request.param == "sqlite":
@@ -52,7 +68,7 @@ def store(request):
         return
     request.getfixturevalue("aws")
     c = boto3.client("dynamodb", region_name=REGION)
-    yield DynamoStore(make_app_table(c), client=c)
+    yield DynamoStore(make_app_table(c), client=AtomicCalls(c))
 
 
 def test_people(store):
@@ -123,14 +139,52 @@ def test_runs_and_the_approvals_queue(store):
     assert [r["thread_id"] for r in store.pending_approvals("u-casey")] == ["th-k"]
     assert {r["thread_id"] for r in store.pending_approvals()} == {"th-a", "th-k"}
 
-    assert store.claim_run("th-a", "pending_approval", "deciding")
-    assert not store.claim_run("th-a", "pending_approval", "deciding")  # the second click loses
-    assert store.pending_approvals("u-jordan") == []
-    assert store.claim_run("th-a", "deciding", "pending_approval")  # a failed decision goes back in the queue
-    assert [r["thread_id"] for r in store.pending_approvals("u-jordan")] == ["th-a"]
     store.set_run("th-a", "u-alex", "done")
     assert store.run("th-a")["approver_id"] == "u-jordan" and store.pending_approvals("u-jordan") == []
-    assert store.run("missing") is None and not store.claim_run("missing", "pending_approval", "deciding")
+    assert store.run("missing") is None
+
+def test_leases(store):
+    mine = store.acquire("th-a", 60)
+    assert mine and store.acquire("th-a", 60) is None and store.acquire("th-b", 60)
+    store.release("th-a", "not-my-token")
+    assert store.acquire("th-a", 60) is None
+    store.release("th-a", mine)
+    expired = store.acquire("th-a", -1)  # its holder died; the lease ran out
+    assert expired and (new := store.acquire("th-a", 60))
+    store.release("th-a", expired)  # the old holder comes back late: it can't free the new one's lease
+    assert store.acquire("th-a", 60) is None
+    store.release("th-a", new)
+
+
+def test_the_same_day_cannot_be_booked_twice(store):
+    first = store.book_leave("u-alex", "2026-12-21", "2026-12-22", "annual", 16.0)
+    with pytest.raises(OverlappingLeave, match=f"#{first}"):
+        store.book_leave("u-alex", "2026-12-22", "2026-12-23", "annual", 16.0)
+    assert store.user("u-alex")["annual_leave_hours"] == 80 and len(store.leave_requests("u-alex")) == 1
+
+
+def test_many_approvals_racing_for_the_same_day(store):
+    gate, results = threading.Barrier(6), []
+
+    def book():
+        gate.wait()
+        try:
+            results.append(store.book_leave("u-alex", "2026-12-21", "2026-12-21", "annual", 8.0))
+        except OverlappingLeave:
+            results.append("refused")
+
+    ts = [threading.Thread(target=book) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(results) == 6 and results.count("refused") == 5
+    assert store.user("u-alex")["annual_leave_hours"] == 88 and len(store.leave_requests("u-alex")) == 1
+
+
+def test_an_action_is_recorded_with_its_id(store):
+    a = store.book_leave("u-alex", "2026-12-21", "2026-12-21", "annual", 8.0, "act-1")
+    b = store.add_equipment_request("u-alex", "monitor", "second screen", "act-2")
+    assert store.done_action("u-alex", "act-1") == a and store.done_action("u-alex", "act-2") == b
+    assert store.done_action("u-alex", "act-3") is None
 
 
 def test_full_approval_flow_on_aws_storage(aws):

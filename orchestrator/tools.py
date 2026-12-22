@@ -12,7 +12,7 @@ from typing import Callable
 
 import httpx
 
-from .db import CATALOG, InsufficientBalance
+from .db import CATALOG, InsufficientBalance, OverlappingLeave
 
 
 class ToolError(ValueError):
@@ -63,6 +63,10 @@ class Ctx:
     thread_id: str
     today: dt.date
     handbook: HandbookClient | None = None
+    action_id: str | None = None  # set for approved actions: the same id is never carried out twice
+
+    def already_done(self) -> int | None:
+        return self.db.done_action(self.user_id, self.action_id) if self.action_id else None
 
     def user(self) -> dict:
         u = self.db.user(self.user_id)
@@ -169,10 +173,14 @@ def _leave_preview(ctx: Ctx, a: dict) -> dict:
 
 
 def request_leave(ctx: Ctx, a: dict) -> dict:
+    done = ctx.already_done()
+    if done:  # carried out just before a crash, and the run is now being resumed
+        return {"status": "approved and booked", "request_id": done}
     p = _leave_preview(ctx, a)  # re-checked at execution time: the balance may have changed while it waited
     try:  # the booking and the balance change happen together, conditional on the balance still covering it
-        rid = ctx.db.book_leave(ctx.user_id, p["start_date"], p["end_date"], p["leave_type"], p["hours"])
-    except InsufficientBalance as e:
+        rid = ctx.db.book_leave(ctx.user_id, p["start_date"], p["end_date"], p["leave_type"], p["hours"],
+                                ctx.action_id)
+    except (InsufficientBalance, OverlappingLeave) as e:
         raise ToolError(str(e)) from e
     return {"status": "approved and booked", "request_id": rid, "hours": p["hours"],
             "balance_after": p["balance_after"]}
@@ -231,7 +239,8 @@ def _equipment_preview(ctx: Ctx, a: dict) -> dict:
 
 def request_equipment(ctx: Ctx, a: dict) -> dict:
     p = _equipment_preview(ctx, a)
-    rid = ctx.db.add_equipment_request(ctx.user_id, p["item"], p["justification"])
+    rid = ctx.already_done() or ctx.db.add_equipment_request(ctx.user_id, p["item"], p["justification"],
+                                                             ctx.action_id)
     return {"status": "approved; IT will ship it", "request_id": rid, "item": p["item"]}
 
 

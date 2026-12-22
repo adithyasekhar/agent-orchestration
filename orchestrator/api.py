@@ -11,6 +11,7 @@ token (see auth.py), never from the request body.
 
 Conversations and records that aren't the caller's answer 404, as if they didn't exist, so ids can't be probed.
 """
+import contextlib
 import datetime as dt
 import logging
 import os
@@ -88,6 +89,7 @@ def create_app(desk: HelpDesk | None = None, auth=None, notifier=None) -> FastAP
     auth = auth or authmod.from_env()
     notifier = notifier or notifymod.from_env()
     db = desk.db
+    lease_s = float(os.environ.get("TURN_LEASE_S", 900))  # longer than any turn: Lambda's own limit is 900 s
     app = FastAPI(title="Agent orchestration help desk", version="2.0.0")
 
     def current_user(authorization: str | None = Header(default=None)) -> dict:
@@ -121,6 +123,17 @@ def create_app(desk: HelpDesk | None = None, auth=None, notifier=None) -> FastAP
                 notifier.approval_needed(run, u["name"] if u else run["user_id"])
         return asdict(result)
 
+    @contextlib.contextmanager
+    def exclusive(thread_id: str, busy: str):
+        """One turn or decision at a time per conversation, across every server."""
+        token = db.acquire(thread_id, lease_s)
+        if not token:
+            raise HTTPException(409, busy)
+        try:
+            yield
+        finally:
+            db.release(thread_id, token)
+
     @app.get("/healthz")
     def healthz():
         return {"status": "ok", "mode": desk.mode, "today": desk.today.isoformat(), "auth": auth.mode}
@@ -142,10 +155,12 @@ def create_app(desk: HelpDesk | None = None, auth=None, notifier=None) -> FastAP
             raise HTTPException(403, "user_id does not match the signed-in user")
         tid = body.thread_id or secrets.token_urlsafe(16)
         own_thread(me, tid)
-        try:
-            return after_turn(desk.chat(me["id"], tid, body.message))
-        except ValueError as e:
-            raise HTTPException(409, str(e)) from e
+        with exclusive(tid, "still working on your previous message in this conversation"):
+            own_thread(me, tid)  # again: a new conversation may have been claimed by someone else meanwhile
+            try:
+                return after_turn(desk.chat(me["id"], tid, body.message))
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from e
 
     @app.get("/approvals")
     def approvals(me: Me):
@@ -158,14 +173,11 @@ def create_app(desk: HelpDesk | None = None, auth=None, notifier=None) -> FastAP
             if run and run["user_id"] == me["id"]:
                 raise HTTPException(403, "you can't approve your own request")
             raise HTTPException(404, "no request of yours to decide on this conversation")
-        # Claim the decision first, so two clicks (or two approvers' tabs) can't both resume the run.
-        if not db.claim_run(thread_id, "pending_approval", "deciding"):
-            raise HTTPException(409, "this request has already been decided")
-        try:
+        # The request stays in the queue until the decision has been carried out, so a crash can't lose it.
+        with exclusive(thread_id, "this request is being decided right now"):
+            if db.run(thread_id)["status"] != "pending_approval":
+                raise HTTPException(409, "this request has already been decided")
             result = desk.decide(thread_id, body.approved, me["name"], body.note)
-        except Exception:
-            db.claim_run(thread_id, "deciding", "pending_approval")
-            raise
         log.info("decision thread=%s approver=%s approved=%s", thread_id, me["id"], body.approved)
         return after_turn(result)
 

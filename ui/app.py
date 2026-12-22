@@ -126,7 +126,7 @@ with tab_chat:
                     with st.expander("What the agents did"):
                         show_trace(chat["turns"][k])
                 k += 1
-    waiting = info if info.get("status") in ("pending_approval", "deciding") and info.get("pending") else None
+    waiting = info if info.get("status") == "pending_approval" and info.get("pending") else None
     if waiting:
         with st.chat_message("assistant"):
             st.info(f"Sent to {waiting['pending']['preview'].get('manager', 'an approver')} for approval: "

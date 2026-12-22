@@ -11,14 +11,17 @@ One table, keys `pk` / `sk`, plus one sparse global secondary index `gsi1` (`gsi
     user#<id>          mem#<hash>           a remembered fact (the hash makes it unique per user)
     run#<thread>       run                  who owns the conversation, its status, and the approval waiting on it;
                                             while pending, gsi1 approver#<manager> so a manager's queue is one query
+    run#<thread>       lease                held while a turn or decision on the conversation is running; has an expiry
+    user#<id>          action#<id>          an approved action that was carried out, so it can't be repeated
     counter            <kind>               the last id handed out for leave / ticket / equip / esc
 
 Booking leave is one transaction: take the hours off the balance only if the balance still covers them, and write
-the booking. Either both happen or neither does, even with two approvals racing for the same balance."""
+the booking. Either both happen or neither does, even with two approvals racing for the same balance or the same dates."""
 from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import time
 from decimal import Decimal
 
@@ -26,7 +29,7 @@ import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from .db import LEAVE_TYPES, SEED_USERS, USER_FIELDS, InsufficientBalance
+from .db import LEAVE_TYPES, SEED_USERS, USER_FIELDS, InsufficientBalance, OverlappingLeave
 
 _ser, _de = TypeSerializer(), TypeDeserializer()
 INT_FIELDS = {"id"}
@@ -148,28 +151,56 @@ class DynamoStore:
                 return r["id"]
         return None
 
-    def book_leave(self, user_id: str, start: str, end: str, leave_type: str, hours: float) -> int:
+    def book_leave(self, user_id: str, start: str, end: str, leave_type: str, hours: float,
+                   action_id: str | None = None) -> int:
         if leave_type not in LEAVE_TYPES:
             raise ValueError(f"leave_type must be one of {LEAVE_TYPES}")
-        col = f"{leave_type}_leave_hours"
-        rid = self._next_id("leave")
-        item = {"pk": f"user#{user_id}", "sk": f"leave#{rid:08d}", "id": rid, "user_id": user_id,
-                "start_date": start, "end_date": end, "leave_type": leave_type, "hours": float(hours),
-                "status": "approved", "created": time.time()}
+        col, rid = f"{leave_type}_leave_hours", None
+        for _ in range(8):
+            # Every booking raises leave_ver. The transaction goes through only if it hasn't moved since the dates
+            # were checked, so two approvals at the same moment can't book the same day twice.
+            profile = _from_ddb(self._get(f"user#{user_id}", "profile") or {})
+            ver = profile.get("leave_ver", 0.0)
+            taken = self.overlapping_leave(user_id, start, end)
+            if taken:
+                raise OverlappingLeave(taken)
+            if profile.get(col, 0.0) < hours:
+                raise InsufficientBalance(f"insufficient {leave_type} leave for {hours:g} hours")
+            rid = rid or self._next_id("leave")
+            item = {"pk": f"user#{user_id}", "sk": f"leave#{rid:08d}", "id": rid, "user_id": user_id,
+                    "start_date": start, "end_date": end, "leave_type": leave_type, "hours": float(hours),
+                    "status": "approved", "created": time.time()}
+            update = {"TableName": self.table, "Key": _to_ddb({"pk": f"user#{user_id}", "sk": "profile"}),
+                      "UpdateExpression": "SET #b = #b - :h, leave_ver = :next",
+                      "ConditionExpression": "#b >= :h AND (leave_ver = :ver OR attribute_not_exists(leave_ver))",
+                      "ExpressionAttributeNames": {"#b": col},
+                      "ExpressionAttributeValues": _to_ddb({":h": float(hours), ":ver": ver, ":next": ver + 1})}
+            if self._transact([{"Update": update}, self._new(item), *self._action(user_id, action_id, rid)]):
+                return rid
+        raise RuntimeError("could not book the leave: too many bookings for this employee at the same moment")
+
+    # --- approved actions already carried out, so resuming a run after a crash can't repeat one
+    def done_action(self, user_id: str, action_id: str) -> int | None:
+        item = self._get(f"user#{user_id}", f"action#{action_id}")
+        return int(_from_ddb(item)["record_id"]) if item else None
+
+    def _action(self, user_id: str, action_id: str | None, record_id: int) -> list[dict]:
+        return [self._new({"pk": f"user#{user_id}", "sk": f"action#{action_id}", "record_id": record_id})] \
+            if action_id else []
+
+    def _new(self, item: dict) -> dict:
+        return {"Put": {"TableName": self.table, "Item": _to_ddb(item),
+                        "ConditionExpression": "attribute_not_exists(pk)"}}
+
+    def _transact(self, items: list[dict]) -> bool:
+        """False if a condition no longer held or another transaction was touching the same items."""
         try:
-            self.c.transact_write_items(TransactItems=[
-                {"Update": {"TableName": self.table, "Key": _to_ddb({"pk": f"user#{user_id}", "sk": "profile"}),
-                            "UpdateExpression": "SET #b = #b - :h", "ConditionExpression": "#b >= :h",
-                            "ExpressionAttributeNames": {"#b": col},
-                            "ExpressionAttributeValues": _to_ddb({":h": float(hours)})}},
-                {"Put": {"TableName": self.table, "Item": _to_ddb(item),
-                         "ConditionExpression": "attribute_not_exists(pk)"}},
-            ])
+            self.c.transact_write_items(TransactItems=items)
+            return True
         except ClientError as e:
             if e.response["Error"]["Code"] == "TransactionCanceledException":
-                raise InsufficientBalance(f"insufficient {leave_type} leave for {hours:g} hours") from e
+                return False
             raise
-        return rid
 
     # --- IT
     def create_ticket(self, user_id: str, category: str, summary: str, priority: str) -> int:
@@ -196,10 +227,12 @@ class DynamoStore:
         return next((r["id"] for r in self.equipment_requests(user_id)
                      if r["item"] == item and r["status"] == "approved"), None)
 
-    def add_equipment_request(self, user_id: str, item: str, justification: str) -> int:
+    def add_equipment_request(self, user_id: str, item: str, justification: str, action_id: str | None = None) -> int:
         rid = self._next_id("equip")
-        self._put({"pk": f"user#{user_id}", "sk": f"equip#{rid:08d}", "id": rid, "user_id": user_id, "item": item,
-                   "justification": justification, "status": "approved", "created": time.time()})
+        row = {"pk": f"user#{user_id}", "sk": f"equip#{rid:08d}", "id": rid, "user_id": user_id, "item": item,
+               "justification": justification, "status": "approved", "created": time.time()}
+        if not self._transact([self._new(row), *self._action(user_id, action_id, rid)]):
+            raise RuntimeError("could not record the equipment request")
         return rid
 
     # --- escalations
@@ -253,25 +286,27 @@ class DynamoStore:
         r["pending"] = json.loads(r["pending"]) if r.get("pending") else None
         return {k: r.get(k) for k in ("thread_id", "user_id", "status", "pending", "updated", "approver_id")}
 
-    def claim_run(self, thread_id: str, expect: str, new: str) -> bool:
-        names = {"#s": "status"}
-        update = "SET #s = :new, updated = :t"
-        if new != "pending_approval":  # leaving the queue: drop the index keys too
-            update += " REMOVE gsi1pk, gsi1sk"
+    # --- leases: one turn or decision at a time per conversation (see AppDB.acquire)
+    def acquire(self, thread_id: str, seconds: float) -> str | None:
+        token, now = secrets.token_hex(8), time.time()
         try:
-            self.c.update_item(TableName=self.table, Key=_to_ddb({"pk": f"run#{thread_id}", "sk": "run"}),
-                               UpdateExpression=update, ConditionExpression="#s = :expect",
-                               ExpressionAttributeNames=names,
-                               ExpressionAttributeValues=_to_ddb({":new": new, ":expect": expect, ":t": time.time()}))
+            self._put({"pk": f"run#{thread_id}", "sk": "lease", "token": token, "until": now + seconds},
+                      ConditionExpression="attribute_not_exists(pk) OR #u < :now",
+                      ExpressionAttributeNames={"#u": "until"}, ExpressionAttributeValues=_to_ddb({":now": now}))
+            return token
         except ClientError as e:
             if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
-                return False
+                return None
             raise
-        if new == "pending_approval":  # put it back in the queue (a decision that failed part-way)
-            r = self.run(thread_id)
-            if r:
-                self.set_run(thread_id, r["user_id"], new, r["pending"])
-        return True
+
+    def release(self, thread_id: str, token: str) -> None:
+        try:
+            self.c.delete_item(TableName=self.table, Key=_to_ddb({"pk": f"run#{thread_id}", "sk": "lease"}),
+                               ConditionExpression="#t = :t", ExpressionAttributeNames={"#t": "token"},
+                               ExpressionAttributeValues=_to_ddb({":t": token}))
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ConditionalCheckFailedException":  # it ran out and someone else has it
+                raise
 
     def pending_approvals(self, approver_id: str | None = None) -> list[dict]:
         if approver_id is None:

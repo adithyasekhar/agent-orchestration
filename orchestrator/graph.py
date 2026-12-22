@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -177,9 +178,12 @@ class HelpDesk:
     def chat(self, user_id: str, thread_id: str, message: str) -> TurnResult:
         cfg = self._cfg(thread_id)
         snap = self.graph.get_state(cfg)
-        if snap.interrupts:
-            raise ValueError("this conversation is waiting for an approval decision")
         t0 = time.perf_counter()
+        if snap.interrupts:
+            if (self.db.run(thread_id) or {}).get("status") != "pending_approval":
+                # The server died after pausing the run but before queueing it for the approver: queue it now.
+                return self._result(thread_id, user_id, t0)
+            raise ValueError("this conversation is waiting for an approval decision")
         self.graph.invoke({"user_id": user_id, "thread_id": thread_id, "user_message": message, "mode": self.mode},
                           cfg)
         return self._result(thread_id, user_id, t0)
@@ -187,10 +191,15 @@ class HelpDesk:
     def decide(self, thread_id: str, approved: bool, approver: str, note: str = "") -> TurnResult:
         cfg = self._cfg(thread_id)
         snap = self.graph.get_state(cfg)
-        if not snap.interrupts:
-            raise ValueError("nothing is waiting for approval in this conversation")
         t0 = time.perf_counter()
-        self.graph.invoke(Command(resume={"approved": bool(approved), "approver": approver, "note": note}), cfg)
+        if snap.interrupts:
+            self.graph.invoke(Command(resume={"approved": bool(approved), "approver": approver, "note": note}), cfg)
+        elif snap.next:
+            # A decision was recorded and the server died while carrying it out. Finish that decision: the approver
+            # already gave it, and part of it may have happened.
+            self.graph.invoke(None, cfg)
+        elif not snap.values.get("reply"):
+            raise ValueError("nothing is waiting for approval in this conversation")
         return self._result(thread_id, snap.values.get("user_id", ""), t0)
 
     def thread_owner(self, thread_id: str) -> str | None:
@@ -354,6 +363,7 @@ class HelpDesk:
                 upd.update(scratch=scratch)
                 return upd
             upd.update(scratch=scratch, pending={"tool": name, "args": clean, "preview": preview, "agent": agent,
+                                                 "action_id": uuid.uuid4().hex,
                                                  "user_id": s["user_id"], "thread_id": s["thread_id"]})
             upd["trace"].append({"node": "agent_step", "agent": agent, "event": "approval_requested", "tool": name,
                                  "args": clean, "preview": preview})
@@ -370,6 +380,7 @@ class HelpDesk:
         agent = s["tasks"][s["task_i"]]["agent"]
         allowed = tools_for(agent)
         ctx = self._ctx(s)
+        ctx.action_id = p.get("action_id")
         t0 = time.perf_counter()
         d = s.get("decision")
         if d is not None and not d.get("approved"):

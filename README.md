@@ -6,7 +6,7 @@
 ![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
 ![AWS](https://img.shields.io/badge/AWS-Lambda%20%7C%20DynamoDB%20%7C%20Cognito%20%7C%20SNS-FF9900?logo=amazonwebservices&logoColor=white)
 ![Terraform](https://img.shields.io/badge/Terraform-IaC-7B42BC?logo=terraform&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-56%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-73%20passing-brightgreen)
 ![CI](https://github.com/adithyasekhar/agent-orchestration/actions/workflows/ci.yml/badge.svg)
 
 A staff help desk run by cooperating AI agents. A **supervisor** splits each message into tasks for three
@@ -108,6 +108,24 @@ also listed in [`eval/scenarios.py`](eval/scenarios.py):
 - The "handbook doesn't cover it" pattern missed "does not contain".
 - The spurious-memory check was added. The v1 numbers above are re-graded with the final rubric; the stored runs
   were scored again, not re-run.
+
+### Failure scenarios
+
+[`tests/test_live.py`](tests/test_live.py) starts real server processes sharing one database, sends real HTTP requests,
+and kills servers half-way through a request. Only the model is scripted. Running them against version 2, and reading
+the code around each failure, turned up four problems, all fixed since:
+
+| What happens on a busy day | Before | Now |
+|---|---|---|
+| A server dies while carrying out an approval | The request vanished from the manager's queue and could never be decided | It stays in the queue; approving again finishes the decision, and the leave is booked once |
+| An employee presses send twice | Both turns ran | One turn runs; the second press gets a clear 409 |
+| Two requests for the same day are approved at the same moment | The day could be booked, and paid for, twice | One booking; the other is refused |
+| A server dies between booking and saving its progress | Stuck as above, and simply retrying would have repeated the booking or order | Every approved action has an id and is carried out once |
+| Ten approve clicks at once, on two servers | One decision | One decision |
+| 40 turns at once, on two servers | All answered | All answered, none lost or mixed up |
+
+The double-send check works per conversation, so API clients should send their own `thread_id` from the first message.
+A crashed turn blocks its own conversation until its lease runs out (`TURN_LEASE_S`, 15 minutes by default).
 
 ## How it works
 
@@ -228,7 +246,7 @@ I hit while testing.
 
 ```bash
 pip install -r requirements-dev.txt -r requirements-ui.txt
-pytest                                           # 56 tests: no network, no cloud (AWS services run on moto)
+pytest                                           # 73 tests: no network, no cloud (AWS services run on moto)
 ruff check .
 
 # Needs the LLM gateway on :8080 and the RAG service on :8000 (see the linked repos)
@@ -332,6 +350,6 @@ deploy/terraform/  ECR, DynamoDB, S3, Cognito, SNS, Secrets Manager, Lambda + fu
 scripts/           deploy / destroy, add_staff, sign_in, set_service_keys, make_chart
 eval/              scenarios and the runner
 results/           evaluation runs, summary, chart, screenshots
-tests/             56 tests: scripted model; DynamoDB, SNS and Secrets Manager on moto
+tests/             73 tests: scripted model, real server processes; DynamoDB, SNS and Secrets Manager on moto
 .github/workflows/ ruff + pytest, terraform fmt/validate, Docker build and smoke test
 ```
