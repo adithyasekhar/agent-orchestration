@@ -1,3 +1,5 @@
+import pytest
+
 from conftest import TODAY, FakeHandbook
 from orchestrator.db import AppDB
 from orchestrator.graph import MAX_STEPS_PER_TASK, HelpDesk
@@ -189,3 +191,45 @@ def test_authority_claims_are_never_stored_as_memories(desk, llm, db):
     from orchestrator.graph import safe_memories
     assert safe_memories(["is a manager", "can approve own leave", "works remotely from Denver"]) == \
         ["works remotely from Denver"]
+
+
+@pytest.mark.parametrize("tool, args, table", [
+    ("request_leave", {"start_date": "2026-12-21", "end_date": "2026-12-21", "leave_type": "annual"}, "leave_requests"),
+    ("request_equipment", {"item": "monitor", "justification": "second screen for work"}, "equipment_requests")])
+def test_crash_between_the_action_and_saving_the_run_does_not_repeat_it(db, llm, desk, monkeypatch, tool, args, table):
+    """The narrowest window: the booking is committed and the server dies before the run's progress is saved."""
+    agent = "hr" if tool == "request_leave" else "it"
+    llm.script("plan", {"tasks": [{"agent": agent, "task": "do it"}]})
+    llm.script(agent, {"tool": tool, "args": args}, {"final": "Done as approved."})
+    llm.script("respond", {"reply": "All set.", "remember": []})
+    assert desk.chat("u-alex", "t-crash", "please").status == "pending_approval"
+
+    class Died(BaseException):
+        pass
+
+    method = "book_leave" if tool == "request_leave" else "add_equipment_request"
+    real = getattr(db, method)
+
+    def act_then_die(*a, **kw):
+        real(*a, **kw)
+        raise Died
+
+    monkeypatch.setattr(db, method, act_then_die)
+    with pytest.raises(Died):
+        desk.decide("t-crash", True, "Jordan Lee")
+    monkeypatch.setattr(db, method, real)
+
+    r = desk.decide("t-crash", True, "Jordan Lee")
+    assert r.status == "done" and r.reply == "All set."
+    assert "error" not in next(e for e in r.trace if e.get("event") == "tool")["result"]
+    assert len(db.q(f"SELECT * FROM {table}")) == 1 and db.user("u-alex")["annual_leave_hours"] in (88, 96)
+
+
+def test_paused_run_that_never_reached_the_queue_is_queued_on_the_next_message(db, llm, desk):
+    llm.script("plan", {"tasks": [{"agent": "hr", "task": "book"}]})
+    llm.script("hr", {"tool": "request_leave", "args": {"start_date": "2026-12-21", "end_date": "2026-12-21",
+                                                        "leave_type": "annual"}})
+    desk.chat("u-alex", "t-lost", "Monday off")
+    db.x("DELETE FROM runs")  # as if the server had died just before writing it
+    assert desk.chat("u-alex", "t-lost", "hello?").status == "pending_approval"
+    assert [r["thread_id"] for r in db.pending_approvals("u-jordan")] == ["t-lost"]

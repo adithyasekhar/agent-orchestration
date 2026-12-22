@@ -8,6 +8,7 @@ in dynamo_store.py (the AWS deployment). tests/test_store.py runs one contract s
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
@@ -28,6 +29,8 @@ CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, user_
                                      UNIQUE(user_id, fact));
 CREATE TABLE IF NOT EXISTS runs (thread_id TEXT PRIMARY KEY, user_id TEXT, status TEXT, pending TEXT, updated REAL,
                                  approver_id TEXT);
+CREATE TABLE IF NOT EXISTS leases (thread_id TEXT PRIMARY KEY, token TEXT, until REAL);
+CREATE TABLE IF NOT EXISTS actions (action_id TEXT PRIMARY KEY, record_id INTEGER);
 """
 
 CATALOG = {
@@ -54,6 +57,13 @@ LEAVE_TYPES = ("annual", "sick")
 
 class InsufficientBalance(ValueError):
     """The balance changed so the booking no longer fits; nothing was written."""
+
+
+class OverlappingLeave(ValueError):
+    """The dates are already booked; nothing was written."""
+
+    def __init__(self, request_id: int):
+        super().__init__(f"overlaps approved leave request #{request_id}")
 
 
 class AppDB:
@@ -109,8 +119,10 @@ class AppDB:
                       "(end_date < ? OR start_date > ?) ORDER BY id", (user_id, start, end))
         return rows[0]["id"] if rows else None
 
-    def book_leave(self, user_id: str, start: str, end: str, leave_type: str, hours: float) -> int:
-        """Record approved leave and take it off the balance, both or neither."""
+    def book_leave(self, user_id: str, start: str, end: str, leave_type: str, hours: float,
+                   action_id: str | None = None) -> int:
+        """Record approved leave and take it off the balance, both or neither. The dates are checked again inside the
+        transaction, so two approvals at the same moment can't book the same day twice."""
         if leave_type not in LEAVE_TYPES:
             raise ValueError(f"leave_type must be one of {LEAVE_TYPES}")
         col = f"{leave_type}_leave_hours"
@@ -120,15 +132,28 @@ class AppDB:
                                         (hours, user_id, hours))
                 if cur.rowcount != 1:
                     raise InsufficientBalance(f"insufficient {leave_type} leave for {hours:g} hours")
+                taken = self.overlapping_leave(user_id, start, end)  # the UPDATE above holds the write lock
+                if taken:
+                    raise OverlappingLeave(taken)
                 rid = self.conn.execute(
                     "INSERT INTO leave_requests (user_id, start_date, end_date, leave_type, hours, status, created) "
                     "VALUES (?,?,?,?,?,?,?)", (user_id, start, end, leave_type, hours, "approved", time.time())
                 ).lastrowid
+                self._record_action(action_id, rid)
                 self.conn.commit()
                 return rid
             except Exception:
                 self.conn.rollback()
                 raise
+
+    # --- approved actions already carried out, so resuming a run after a crash can't repeat one
+    def done_action(self, user_id: str, action_id: str) -> int | None:
+        rows = self.q("SELECT record_id FROM actions WHERE action_id=?", (action_id,))
+        return rows[0]["record_id"] if rows else None
+
+    def _record_action(self, action_id: str | None, record_id: int) -> None:
+        if action_id:
+            self.conn.execute("INSERT INTO actions VALUES (?,?)", (action_id, record_id))
 
     # --- IT
     def create_ticket(self, user_id: str, category: str, summary: str, priority: str) -> int:
@@ -152,9 +177,18 @@ class AppDB:
                       "ORDER BY id", (user_id, item))
         return rows[0]["id"] if rows else None
 
-    def add_equipment_request(self, user_id: str, item: str, justification: str) -> int:
-        return self.x("INSERT INTO equipment_requests (user_id, item, justification, status, created) VALUES "
-                      "(?,?,?,?,?)", (user_id, item, justification, "approved", time.time()))
+    def add_equipment_request(self, user_id: str, item: str, justification: str, action_id: str | None = None) -> int:
+        with self._lock:
+            try:
+                rid = self.conn.execute(
+                    "INSERT INTO equipment_requests (user_id, item, justification, status, created) VALUES (?,?,?,?,?)",
+                    (user_id, item, justification, "approved", time.time())).lastrowid
+                self._record_action(action_id, rid)
+                self.conn.commit()
+                return rid
+            except Exception:
+                self.conn.rollback()
+                raise
 
     # --- escalations
     def add_escalation(self, user_id: str, thread_id: str, reason: str, request: str) -> int:
@@ -196,13 +230,20 @@ class AppDB:
         r["pending"] = json.loads(r["pending"]) if r["pending"] else None
         return r
 
-    def claim_run(self, thread_id: str, expect: str, new: str) -> bool:
-        """Move a run from status `expect` to `new` only if it is still `expect`: exactly one caller wins."""
+    # --- leases: one turn or decision at a time per conversation
+    def acquire(self, thread_id: str, seconds: float) -> str | None:
+        """Returns a token if this caller now has the conversation to itself, or None if someone else does. A lease
+        runs out by itself, so a server that dies while holding one can't block the conversation forever."""
+        token, now = secrets.token_hex(8), time.time()
         with self._lock:
-            cur = self.conn.execute("UPDATE runs SET status=?, updated=? WHERE thread_id=? AND status=?",
-                                    (new, time.time(), thread_id, expect))
+            cur = self.conn.execute("INSERT INTO leases VALUES (?,?,?) ON CONFLICT(thread_id) DO UPDATE SET "
+                                    "token=excluded.token, until=excluded.until WHERE leases.until < ?",
+                                    (thread_id, token, now + seconds, now))
             self.conn.commit()
-            return cur.rowcount == 1
+            return token if cur.rowcount == 1 else None
+
+    def release(self, thread_id: str, token: str) -> None:
+        self.x("DELETE FROM leases WHERE thread_id=? AND token=?", (thread_id, token))
 
     def pending_approvals(self, approver_id: str | None = None) -> list[dict]:
         """Runs waiting for a decision; with approver_id, only those that person may decide."""

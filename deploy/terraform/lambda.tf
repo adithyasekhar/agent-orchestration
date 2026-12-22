@@ -32,8 +32,8 @@ data "aws_iam_policy_document" "app" {
 
   statement {
     sid = "AppData" # TransactWriteItems is authorized as the PutItem / UpdateItem inside it
-    actions = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan",
-    "dynamodb:ConditionCheckItem"]
+    actions = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query",
+    "dynamodb:Scan", "dynamodb:ConditionCheckItem"]
     resources = [aws_dynamodb_table.app.arn, "${aws_dynamodb_table.app.arn}/index/gsi1"]
   }
 
