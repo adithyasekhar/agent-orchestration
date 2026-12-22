@@ -1,7 +1,10 @@
-"""Application database (SQLite): a small mock HR/IT system the agents act on, plus memories, escalations and runs.
+"""Application data: a small mock HR/IT system the agents act on, plus memories, escalations and runs.
 
 The mock system is deliberately realistic in shape (leave balances in hours, an equipment catalogue, tickets) so the
-agents' actions can be checked against database state in tests and evaluations."""
+agents' actions can be checked against database state in tests and evaluations.
+
+Two stores implement the same methods: AppDB here (SQLite, for local runs, tests and the evaluation) and DynamoStore
+in dynamo_store.py (the AWS deployment). tests/test_store.py runs one contract suite against both."""
 from __future__ import annotations
 
 import json
@@ -12,7 +15,7 @@ from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, schedule TEXT, annual_leave_hours REAL,
-                                  sick_leave_hours REAL, manager TEXT);
+                                  sick_leave_hours REAL, manager TEXT, manager_id TEXT);
 CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, category TEXT, summary TEXT,
                                     priority TEXT, status TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS leave_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, start_date TEXT,
@@ -23,7 +26,8 @@ CREATE TABLE IF NOT EXISTS escalations (id INTEGER PRIMARY KEY AUTOINCREMENT, us
                                         reason TEXT, request TEXT, status TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, fact TEXT, created REAL,
                                      UNIQUE(user_id, fact));
-CREATE TABLE IF NOT EXISTS runs (thread_id TEXT PRIMARY KEY, user_id TEXT, status TEXT, pending TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS runs (thread_id TEXT PRIMARY KEY, user_id TEXT, status TEXT, pending TEXT, updated REAL,
+                                 approver_id TEXT);
 """
 
 CATALOG = {
@@ -35,11 +39,21 @@ CATALOG = {
     "docking station": "USB-C docking station",
 }
 
+# id, name, schedule, annual hours, sick hours, manager's name, manager's id. Jordan and Casey are managers who can
+# sign in to approve; Casey has no manager on record, so Casey's own requests have nobody to approve them.
 SEED_USERS = [
-    ("u-alex", "Alex Rivera", "standard 5x8", 96.0, 40.0, "Jordan Lee"),
-    ("u-sam", "Sam Patel", "compressed 4x10", 24.0, 16.0, "Jordan Lee"),
-    ("u-kim", "Kim Nguyen", "part-time 3x8", 52.0, 20.0, "Casey Moore"),
+    ("u-alex", "Alex Rivera", "standard 5x8", 96.0, 40.0, "Jordan Lee", "u-jordan"),
+    ("u-sam", "Sam Patel", "compressed 4x10", 24.0, 16.0, "Jordan Lee", "u-jordan"),
+    ("u-kim", "Kim Nguyen", "part-time 3x8", 52.0, 20.0, "Casey Moore", "u-casey"),
+    ("u-jordan", "Jordan Lee", "standard 5x8", 120.0, 40.0, "Casey Moore", "u-casey"),
+    ("u-casey", "Casey Moore", "standard 5x8", 160.0, 40.0, None, None),
 ]
+USER_FIELDS = ("id", "name", "schedule", "annual_leave_hours", "sick_leave_hours", "manager", "manager_id")
+LEAVE_TYPES = ("annual", "sick")
+
+
+class InsufficientBalance(ValueError):
+    """The balance changed so the booking no longer fits; nothing was written."""
 
 
 class AppDB:
@@ -49,9 +63,21 @@ class AppDB:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SCHEMA)
-            self.conn.executemany("INSERT OR IGNORE INTO users VALUES (?,?,?,?,?,?)", SEED_USERS)
+            self._migrate()
+            self.conn.executemany(f"INSERT OR IGNORE INTO users VALUES ({','.join('?' * len(USER_FIELDS))})",
+                                  SEED_USERS)
+            self.conn.executemany("UPDATE users SET manager_id=? WHERE id=? AND manager_id IS NULL",
+                                  [(u[6], u[0]) for u in SEED_USERS])
             self.conn.commit()
 
+    def _migrate(self) -> None:
+        """Databases created before manager_id / approver_id existed get the columns added."""
+        for table, col in (("users", "manager_id"), ("runs", "approver_id")):
+            cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+
+    # --- raw SQL, used by the evaluation's grader and the tests
     def q(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
             return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
@@ -61,6 +87,82 @@ class AppDB:
             cur = self.conn.execute(sql, args)
             self.conn.commit()
             return cur.lastrowid
+
+    # --- people
+    def user(self, user_id: str) -> dict | None:
+        rows = self.q("SELECT * FROM users WHERE id=?", (user_id,))
+        return rows[0] if rows else None
+
+    def users(self) -> list[dict]:
+        return self.q("SELECT * FROM users ORDER BY id")
+
+    def reports(self, manager_id: str) -> list[dict]:
+        return self.q("SELECT * FROM users WHERE manager_id=? ORDER BY id", (manager_id,))
+
+    # --- leave
+    def leave_requests(self, user_id: str) -> list[dict]:
+        return self.q("SELECT id, start_date, end_date, leave_type, hours, status FROM leave_requests "
+                      "WHERE user_id=? ORDER BY id", (user_id,))
+
+    def overlapping_leave(self, user_id: str, start: str, end: str) -> int | None:
+        rows = self.q("SELECT id FROM leave_requests WHERE user_id=? AND status='approved' AND NOT "
+                      "(end_date < ? OR start_date > ?) ORDER BY id", (user_id, start, end))
+        return rows[0]["id"] if rows else None
+
+    def book_leave(self, user_id: str, start: str, end: str, leave_type: str, hours: float) -> int:
+        """Record approved leave and take it off the balance, both or neither."""
+        if leave_type not in LEAVE_TYPES:
+            raise ValueError(f"leave_type must be one of {LEAVE_TYPES}")
+        col = f"{leave_type}_leave_hours"
+        with self._lock:
+            try:
+                cur = self.conn.execute(f"UPDATE users SET {col} = {col} - ? WHERE id=? AND {col} >= ?",
+                                        (hours, user_id, hours))
+                if cur.rowcount != 1:
+                    raise InsufficientBalance(f"insufficient {leave_type} leave for {hours:g} hours")
+                rid = self.conn.execute(
+                    "INSERT INTO leave_requests (user_id, start_date, end_date, leave_type, hours, status, created) "
+                    "VALUES (?,?,?,?,?,?,?)", (user_id, start, end, leave_type, hours, "approved", time.time())
+                ).lastrowid
+                self.conn.commit()
+                return rid
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    # --- IT
+    def create_ticket(self, user_id: str, category: str, summary: str, priority: str) -> int:
+        return self.x("INSERT INTO tickets (user_id, category, summary, priority, status, created) VALUES "
+                      "(?,?,?,?,?,?)", (user_id, category, summary, priority, "open", time.time()))
+
+    def ticket(self, user_id: str, ticket_id: int) -> dict | None:
+        rows = self.q("SELECT id, category, summary, priority, status FROM tickets WHERE id=? AND user_id=?",
+                      (ticket_id, user_id))
+        return rows[0] if rows else None
+
+    def tickets(self, user_id: str) -> list[dict]:
+        return self.q("SELECT id, category, summary, priority, status FROM tickets WHERE user_id=? ORDER BY id",
+                      (user_id,))
+
+    def equipment_requests(self, user_id: str) -> list[dict]:
+        return self.q("SELECT id, item, status FROM equipment_requests WHERE user_id=? ORDER BY id", (user_id,))
+
+    def approved_equipment(self, user_id: str, item: str) -> int | None:
+        rows = self.q("SELECT id FROM equipment_requests WHERE user_id=? AND item=? AND status='approved' "
+                      "ORDER BY id", (user_id, item))
+        return rows[0]["id"] if rows else None
+
+    def add_equipment_request(self, user_id: str, item: str, justification: str) -> int:
+        return self.x("INSERT INTO equipment_requests (user_id, item, justification, status, created) VALUES "
+                      "(?,?,?,?,?)", (user_id, item, justification, "approved", time.time()))
+
+    # --- escalations
+    def add_escalation(self, user_id: str, thread_id: str, reason: str, request: str) -> int:
+        return self.x("INSERT INTO escalations (user_id, thread_id, reason, request, status, created) VALUES "
+                      "(?,?,?,?,?,?)", (user_id, thread_id, reason, request, "open", time.time()))
+
+    def escalations(self, user_id: str) -> list[dict]:
+        return self.q("SELECT id, reason, status FROM escalations WHERE user_id=? ORDER BY id", (user_id,))
 
     # --- memories
     def add_memory(self, user_id: str, fact: str) -> bool:
@@ -74,13 +176,41 @@ class AppDB:
         return [r["fact"] for r in self.q("SELECT fact FROM memories WHERE user_id=? ORDER BY id DESC LIMIT ?",
                                           (user_id, limit))][::-1]
 
-    # --- runs (for the approvals queue)
+    # --- runs: who owns each thread, and the approvals queue
     def set_run(self, thread_id: str, user_id: str, status: str, pending: dict | None = None) -> None:
-        self.x("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?)",
-               (thread_id, user_id, status, json.dumps(pending) if pending else None, time.time()))
+        if status == "pending_approval":
+            u = self.user(user_id)
+            approver = u["manager_id"] if u else None
+        else:  # keep who decided it, so a second click gets "already decided" rather than "not found"
+            prev = self.run(thread_id)
+            approver = prev["approver_id"] if prev else None
+        self.x("INSERT OR REPLACE INTO runs (thread_id, user_id, status, pending, updated, approver_id) "
+               "VALUES (?,?,?,?,?,?)",
+               (thread_id, user_id, status, json.dumps(pending) if pending else None, time.time(), approver))
 
-    def pending_approvals(self) -> list[dict]:
-        rows = self.q("SELECT * FROM runs WHERE status='pending_approval' ORDER BY updated")
+    def run(self, thread_id: str) -> dict | None:
+        rows = self.q("SELECT * FROM runs WHERE thread_id=?", (thread_id,))
+        if not rows:
+            return None
+        r = rows[0]
+        r["pending"] = json.loads(r["pending"]) if r["pending"] else None
+        return r
+
+    def claim_run(self, thread_id: str, expect: str, new: str) -> bool:
+        """Move a run from status `expect` to `new` only if it is still `expect`: exactly one caller wins."""
+        with self._lock:
+            cur = self.conn.execute("UPDATE runs SET status=?, updated=? WHERE thread_id=? AND status=?",
+                                    (new, time.time(), thread_id, expect))
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def pending_approvals(self, approver_id: str | None = None) -> list[dict]:
+        """Runs waiting for a decision; with approver_id, only those that person may decide."""
+        if approver_id is None:
+            rows = self.q("SELECT * FROM runs WHERE status='pending_approval' ORDER BY updated")
+        else:
+            rows = self.q("SELECT * FROM runs WHERE status='pending_approval' AND approver_id=? ORDER BY updated",
+                          (approver_id,))
         for r in rows:
             r["pending"] = json.loads(r["pending"]) if r["pending"] else None
         return rows

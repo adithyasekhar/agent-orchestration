@@ -22,11 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "eval"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+from scenarios import SCENARIOS  # noqa: E402
+
 from orchestrator.db import AppDB  # noqa: E402
 from orchestrator.graph import HelpDesk  # noqa: E402
 from orchestrator.llm import GatewayLLM  # noqa: E402
 from orchestrator.tools import HandbookClient  # noqa: E402
-from scenarios import SCENARIOS  # noqa: E402
 
 TODAY = dt.date(2026, 12, 16)
 

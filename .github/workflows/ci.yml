@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Test (scripted model, no network or cloud credentials; DynamoDB, SNS and Secrets Manager run on moto)
+        run: pytest -q
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image (the same one Lambda runs)
+        run: docker build -t helpdesk:ci .
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name hd -p 8100:8100 -e AUTH_MODE=dev -e DEV_AUTH_SECRET="$(openssl rand -hex 32)" helpdesk:ci
+          for i in $(seq 1 30); do curl -sf localhost:8100/healthz && break; sleep 1; done
+          echo
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8100/approvals)" = 401
+          tok=$(curl -sf localhost:8100/dev/token -H 'content-type: application/json' -d '{"user_id":"u-jordan"}' \
+            | python3 -c 'import sys, json; print(json.load(sys.stdin)["access_token"])')
+          curl -sf localhost:8100/me -H "Authorization: Bearer $tok" | tee /tmp/me.json
+          grep -q '"reports":\["u-alex","u-sam"\]' /tmp/me.json
+          test "$(curl -sf localhost:8100/approvals -H "Authorization: Bearer $tok")" = "[]"
+          docker exec hd test -x /opt/extensions/lambda-adapter
+      - if: failure()
+        run: docker logs hd

@@ -18,7 +18,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -193,6 +193,13 @@ class HelpDesk:
         self.graph.invoke(Command(resume={"approved": bool(approved), "approver": approver, "note": note}), cfg)
         return self._result(thread_id, snap.values.get("user_id", ""), t0)
 
+    def thread_owner(self, thread_id: str) -> str | None:
+        """The employee a conversation belongs to, or None for a thread that doesn't exist yet."""
+        run = self.db.run(thread_id)
+        if run:
+            return run["user_id"]
+        return self.graph.get_state(self._cfg(thread_id)).values.get("user_id")
+
     def history(self, thread_id: str) -> list[dict]:
         return self.graph.get_state(self._cfg(thread_id)).values.get("messages", [])
 
@@ -233,7 +240,8 @@ class HelpDesk:
     def start_turn(self, s: State) -> dict:
         msgs = s.get("messages", []) + [{"role": "user", "content": s["user_message"]}]
         return {"messages": msgs, "memories": self.db.memories(s["user_id"]), "tasks": [], "task_i": 0,
-                "scratch": [], "findings": [], "pending": None, "succeeded": [], "pushbacks": 0, "decision": None, "reply": "", "remember": [],
+                "scratch": [], "findings": [], "pending": None, "succeeded": [], "pushbacks": 0, "decision": None,
+                "reply": "", "remember": [],
                 "trace": [], "cost_usd": 0.0, "llm_calls": 0, "mode": s.get("mode", self.mode)}
 
     def plan(self, s: State) -> dict:

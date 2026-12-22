@@ -1,8 +1,7 @@
-from orchestrator.db import AppDB
-from orchestrator.graph import HelpDesk, MAX_STEPS_PER_TASK
-from orchestrator.llm import LLMError
-
 from conftest import TODAY, FakeHandbook
+from orchestrator.db import AppDB
+from orchestrator.graph import MAX_STEPS_PER_TASK, HelpDesk
+from orchestrator.llm import LLMError
 
 LEAVE = {"start_date": "2026-12-21", "end_date": "2026-12-22", "leave_type": "annual", "reason": "family"}
 
@@ -125,8 +124,9 @@ def test_waiting_thread_refuses_new_messages(desk, llm):
 
 
 def test_approval_survives_a_restart(tmp_path, llm):
-    from langgraph.checkpoint.sqlite import SqliteSaver
     import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
     db = AppDB(tmp_path / "app.db")
     saver1 = SqliteSaver(sqlite3.connect(tmp_path / "ckpt.db", check_same_thread=False))
     leave_script(llm)

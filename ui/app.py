@@ -1,6 +1,9 @@
 """Streamlit front end for the help desk API: employee chat, the approver's queue, and the records agents act on.
 
     streamlit run ui/app.py        (API_URL defaults to http://127.0.0.1:8100)
+
+Needs the API running with AUTH_MODE=dev: the sidebar's "Signed in as" picker gets a token for that employee from
+POST /dev/token, and every call carries it, so each person sees only their own chats and their team's approvals.
 """
 from __future__ import annotations
 
@@ -13,13 +16,16 @@ import streamlit as st
 
 API = os.environ.get("API_URL", "http://127.0.0.1:8100").rstrip("/")
 http = httpx.Client(base_url=API, timeout=300)
+DEMO_USERS = {"u-alex": "Alex Rivera", "u-sam": "Sam Patel", "u-kim": "Kim Nguyen",
+              "u-jordan": "Jordan Lee (manager)", "u-casey": "Casey Moore (manager)"}
 
 st.set_page_config(page_title="Help desk agents", layout="wide")
 
 
 def api(method: str, path: str, **kw):
+    token = st.session_state.get("token")
     try:
-        r = http.request(method, path, **kw)
+        r = http.request(method, path, headers={"Authorization": f"Bearer {token}"} if token else {}, **kw)
     except httpx.TransportError:
         st.error(f"Can't reach the help desk API at {API}.")
         st.stop()
@@ -34,8 +40,12 @@ def api(method: str, path: str, **kw):
 chats = st.session_state.setdefault("chats", {})
 
 
+def thread_info(thread) -> dict:
+    return (api("GET", f"/threads/{thread}") or {}) if thread else {}
+
+
 def history(thread):
-    return (api("GET", f"/threads/{thread}") or {}).get("messages", []) if thread else []
+    return thread_info(thread).get("messages", [])
 
 
 def remember_turn(chat: dict, result: dict):
@@ -74,10 +84,15 @@ def show_trace(t: dict):
 
 
 # ---------------------------------------------------------------- sidebar
-users = api("GET", "/users") or []
-by_id = {u["id"]: u for u in users}
-uid = st.sidebar.selectbox("Signed in as", list(by_id), format_func=lambda i: by_id[i]["name"])
-me = api("GET", f"/users/{uid}")
+uid = st.sidebar.selectbox("Signed in as", list(DEMO_USERS), format_func=DEMO_USERS.get)
+if st.session_state.get("token_for") != uid:
+    st.session_state.token = None
+    tok = api("POST", "/dev/token", json={"user_id": uid})
+    if not tok:
+        st.error("The API doesn't issue demo tokens: start it with AUTH_MODE=dev.")
+        st.stop()
+    st.session_state.token, st.session_state.token_for = tok["access_token"], uid
+me = api("GET", "/me")
 chat = chats.setdefault(uid, {"thread": None, "turns": {}})
 st.sidebar.caption(f"{me['schedule']} schedule · manager: {me['manager']}")
 c1, c2 = st.sidebar.columns(2)
@@ -92,12 +107,13 @@ if st.sidebar.button("New conversation", use_container_width=True):
     st.rerun()
 
 queue = api("GET", "/approvals") or []
-tab_chat, tab_appr, tab_rec = st.tabs(["Chat", f"Approvals ({len(queue)})", "Records"])
+tab_chat, tab_appr, tab_rec = st.tabs(["Chat", f"Team approvals ({len(queue)})", "Records"])
 
 # ---------------------------------------------------------------- chat
 with tab_chat:
     st.subheader(f"Help desk · {me['name']}")
-    msgs = history(chat["thread"])
+    info = thread_info(chat["thread"])
+    msgs = info.get("messages", [])
     if not msgs:
         st.caption("Try: “My laptop was stolen and I need Monday off to file a police report.” · "
                    "“How do I get reimbursed for a work trip?” · “Order me a headset.”")
@@ -110,7 +126,7 @@ with tab_chat:
                     with st.expander("What the agents did"):
                         show_trace(chat["turns"][k])
                 k += 1
-    waiting = next((q for q in queue if q["thread_id"] == chat["thread"]), None)
+    waiting = info if info.get("status") in ("pending_approval", "deciding") and info.get("pending") else None
     if waiting:
         with st.chat_message("assistant"):
             st.info(f"Sent to {waiting['pending']['preview'].get('manager', 'an approver')} for approval: "
@@ -119,7 +135,7 @@ with tab_chat:
         with st.chat_message("user"):
             st.markdown(prompt)
         with st.spinner("Agents working…"):
-            r = api("POST", "/chat", json={"user_id": uid, "message": prompt, "thread_id": chat["thread"]})
+            r = api("POST", "/chat", json={"message": prompt, "thread_id": chat["thread"]})
         if r:
             chat["thread"] = r["thread_id"]
             if r["status"] == "done":
@@ -128,10 +144,12 @@ with tab_chat:
 
 # ---------------------------------------------------------------- approvals
 with tab_appr:
-    st.subheader("Approvals queue")
-    approver = st.text_input("Approving as", "Jordan Lee")
-    if not queue:
-        st.caption("Nothing is waiting for a decision.")
+    st.subheader("Requests from your team")
+    if not me["reports"]:
+        st.caption(f"{me['name']} has no direct reports, so there is nothing to approve. Sign in as Jordan Lee or "
+                   "Casey Moore to approve requests.")
+    elif not queue:
+        st.caption("Nothing is waiting for your decision.")
     for q in queue:
         p = q["pending"]
         pv = p["preview"]
@@ -146,7 +164,7 @@ with tab_appr:
                 if col.button(label, key=f"{label}-{q['thread_id']}", type="primary" if ok else "secondary"):
                     with st.spinner("Resuming the agents…"):
                         r = api("POST", f"/approvals/{q['thread_id']}",
-                                json={"approved": ok, "approver": approver, "note": note})
+                                json={"approved": ok, "note": note})
                     if r:  # keep the trace for whichever chat was waiting (the reply itself is on the server)
                         for c in chats.values():
                             if c["thread"] == q["thread_id"]:

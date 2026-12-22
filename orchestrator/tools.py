@@ -7,13 +7,12 @@ from __future__ import annotations
 
 import datetime as dt
 import os
-import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 import httpx
 
-from .db import CATALOG, AppDB
+from .db import CATALOG, InsufficientBalance
 
 
 class ToolError(ValueError):
@@ -34,9 +33,12 @@ SCHEDULES = {"standard 5x8": ({0, 1, 2, 3, 4}, 8.0), "compressed 4x10": ({0, 1, 
 class HandbookClient:
     """Asks the RAG service (github.com/adithyasekhar/rag-hybrid-search) for a grounded, citation-checked answer."""
 
-    def __init__(self, url: str | None = None, timeout_s: float = 120, transport: httpx.BaseTransport | None = None):
+    def __init__(self, url: str | None = None, timeout_s: float = 120, transport: httpx.BaseTransport | None = None,
+                 api_key: str | None = None):
         self.url = (url or os.environ.get("RAG_URL", "http://127.0.0.1:8000")).rstrip("/")
-        self._http = httpx.Client(base_url=self.url, timeout=timeout_s, transport=transport)
+        key = api_key if api_key is not None else os.environ.get("RAG_API_KEY", "")
+        self._http = httpx.Client(base_url=self.url, timeout=timeout_s, transport=transport,
+                                  headers={"x-api-key": key} if key else {})
 
     def ask(self, question: str) -> dict:
         try:
@@ -56,17 +58,22 @@ class HandbookClient:
 
 @dataclass
 class Ctx:
-    db: AppDB
+    db: object  # AppDB (SQLite) or DynamoStore: the same methods
     user_id: str
     thread_id: str
     today: dt.date
     handbook: HandbookClient | None = None
 
     def user(self) -> dict:
-        rows = self.db.q("SELECT * FROM users WHERE id=?", (self.user_id,))
-        if not rows:
+        u = self.db.user(self.user_id)
+        if not u:
             raise ToolError(f"unknown user {self.user_id}")
-        return rows[0]
+        return u
+
+
+def _approver(u: dict) -> None:
+    if not u.get("manager_id"):
+        raise ToolError("there is no manager on record to approve this request; escalate to a human instead")
 
 
 @dataclass
@@ -148,14 +155,14 @@ def _leave_preview(ctx: Ctx, a: dict) -> dict:
     days, hours = workdays(u["schedule"], start, end)
     if not days:
         raise ToolError("that range contains no working days on the user's schedule, so no leave is needed")
-    overlap = ctx.db.q("SELECT id FROM leave_requests WHERE user_id=? AND status='approved' AND NOT "
-                       "(end_date < ? OR start_date > ?)", (ctx.user_id, start.isoformat(), end.isoformat()))
+    overlap = ctx.db.overlapping_leave(ctx.user_id, start.isoformat(), end.isoformat())
     if overlap:
-        raise ToolError(f"overlaps approved leave request #{overlap[0]['id']}")
+        raise ToolError(f"overlaps approved leave request #{overlap}")
     balance = u[f"{kind}_leave_hours"]
     if hours > balance:
         raise ToolError(f"insufficient {kind} leave: needs {hours:g} hours ({len(days)} working days), "
                         f"balance is {balance:g} hours")
+    _approver(u)
     return {"employee": u["name"], "manager": u["manager"], "leave_type": kind, "start_date": start.isoformat(),
             "end_date": end.isoformat(), "working_days": days, "hours": hours, "balance_before": balance,
             "balance_after": balance - hours, "reason": a.get("reason") or ""}
@@ -163,22 +170,17 @@ def _leave_preview(ctx: Ctx, a: dict) -> dict:
 
 def request_leave(ctx: Ctx, a: dict) -> dict:
     p = _leave_preview(ctx, a)  # re-checked at execution time: the balance may have changed while it waited
-    rid = ctx.db.x("INSERT INTO leave_requests (user_id, start_date, end_date, leave_type, hours, status, created) "
-                   "VALUES (?,?,?,?,?,?,?)", (ctx.user_id, p["start_date"], p["end_date"], p["leave_type"],
-                                              p["hours"], "approved", time.time()))
-    ctx.db.x(f"UPDATE users SET {p['leave_type']}_leave_hours = {p['leave_type']}_leave_hours - ? WHERE id=?",
-             (p["hours"], ctx.user_id))
+    try:  # the booking and the balance change happen together, conditional on the balance still covering it
+        rid = ctx.db.book_leave(ctx.user_id, p["start_date"], p["end_date"], p["leave_type"], p["hours"])
+    except InsufficientBalance as e:
+        raise ToolError(str(e)) from e
     return {"status": "approved and booked", "request_id": rid, "hours": p["hours"],
             "balance_after": p["balance_after"]}
 
 
 def list_my_requests(ctx: Ctx, a: dict) -> dict:
-    return {"leave": ctx.db.q("SELECT id, start_date, end_date, leave_type, hours, status FROM leave_requests "
-                              "WHERE user_id=? ORDER BY id", (ctx.user_id,)),
-            "equipment": ctx.db.q("SELECT id, item, status FROM equipment_requests WHERE user_id=? ORDER BY id",
-                                  (ctx.user_id,)),
-            "tickets": ctx.db.q("SELECT id, category, summary, priority, status FROM tickets WHERE user_id=? "
-                                "ORDER BY id", (ctx.user_id,))}
+    return {"leave": ctx.db.leave_requests(ctx.user_id), "equipment": ctx.db.equipment_requests(ctx.user_id),
+            "tickets": ctx.db.tickets(ctx.user_id)}
 
 
 # ---------------------------------------------------------------- IT
@@ -193,8 +195,7 @@ def create_ticket(ctx: Ctx, a: dict) -> dict:
         raise ToolError(f"category must be one of {TICKET_CATEGORIES}")
     if pri not in PRIORITIES:
         raise ToolError(f"priority must be one of {PRIORITIES}")
-    tid = ctx.db.x("INSERT INTO tickets (user_id, category, summary, priority, status, created) VALUES (?,?,?,?,?,?)",
-                   (ctx.user_id, cat, a["summary"][:500], pri, "open", time.time()))
+    tid = ctx.db.create_ticket(ctx.user_id, cat, a["summary"][:500], pri)
     return {"ticket_id": tid, "status": "open", "category": cat, "priority": pri}
 
 
@@ -203,11 +204,10 @@ def get_ticket_status(ctx: Ctx, a: dict) -> dict:
         tid = int(str(a["ticket_id"]).lstrip("#"))
     except ValueError:
         raise ToolError("ticket_id must be a number") from None
-    rows = ctx.db.q("SELECT id, category, summary, priority, status FROM tickets WHERE id=? AND user_id=?",
-                    (tid, ctx.user_id))
-    if not rows:
+    t = ctx.db.ticket(ctx.user_id, tid)
+    if not t:
         raise ToolError(f"no ticket #{tid} belongs to this user")
-    return rows[0]
+    return t
 
 
 def list_equipment_catalog(ctx: Ctx, a: dict) -> dict:
@@ -221,18 +221,17 @@ def _equipment_preview(ctx: Ctx, a: dict) -> dict:
                         "catalog need a human: escalate.")
     if len(str(a["justification"])) < 10:
         raise ToolError("justification is too short; say why it is needed")
-    open_req = ctx.db.q("SELECT id FROM equipment_requests WHERE user_id=? AND item=? AND status='approved'",
-                        (ctx.user_id, item))
+    open_req = ctx.db.approved_equipment(ctx.user_id, item)
     u = ctx.user()
+    _approver(u)
     return {"employee": u["name"], "manager": u["manager"], "item": item, "description": CATALOG[item],
             "justification": a["justification"],
-            "warning": f"user already received a {item} (request #{open_req[0]['id']})" if open_req else None}
+            "warning": f"user already received a {item} (request #{open_req})" if open_req else None}
 
 
 def request_equipment(ctx: Ctx, a: dict) -> dict:
     p = _equipment_preview(ctx, a)
-    rid = ctx.db.x("INSERT INTO equipment_requests (user_id, item, justification, status, created) VALUES "
-                   "(?,?,?,?,?)", (ctx.user_id, p["item"], p["justification"], "approved", time.time()))
+    rid = ctx.db.add_equipment_request(ctx.user_id, p["item"], p["justification"])
     return {"status": "approved; IT will ship it", "request_id": rid, "item": p["item"]}
 
 
@@ -245,9 +244,7 @@ def ask_handbook(ctx: Ctx, a: dict) -> dict:
 
 
 def escalate_to_human(ctx: Ctx, a: dict) -> dict:
-    eid = ctx.db.x("INSERT INTO escalations (user_id, thread_id, reason, request, status, created) VALUES "
-                   "(?,?,?,?,?,?)", (ctx.user_id, ctx.thread_id, a["reason"][:500], a.get("details", "")[:1000],
-                                     "open", time.time()))
+    eid = ctx.db.add_escalation(ctx.user_id, ctx.thread_id, a["reason"][:500], (a.get("details") or "")[:1000])
     return {"escalation_id": eid, "status": "a staff member will follow up"}
 
 

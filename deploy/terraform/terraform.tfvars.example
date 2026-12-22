@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars (gitignored) and edit.
+region      = "us-east-2"
+gateway_url = "https://<llm-gateway function URL id>.lambda-url.us-east-2.on.aws"
+rag_url     = "https://<rag service URL>"
+
+# Managers who should get an email when someone on their team needs an approval (they confirm the subscription).
+# approver_emails = { "u-jordan" = "jordan@example.com" }
