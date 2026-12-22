@@ -1,2 +1,5 @@
 -r requirements.txt
 pytest>=8
+moto[dynamodb,sns,sqs,secretsmanager]>=5
+ruff>=0.8
+botocore[crt]>=1.35

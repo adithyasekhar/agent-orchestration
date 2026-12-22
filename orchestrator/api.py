@@ -1,101 +1,195 @@
-"""HTTP API.
+"""HTTP API. Every route except /healthz needs `Authorization: Bearer <token>`; who the caller is comes from the
+token (see auth.py), never from the request body.
 
-    POST /chat                       {user_id, message, thread_id?}  -> reply, or a pending approval
-    GET  /approvals                  runs waiting for a human decision (the approver's queue)
-    POST /approvals/{thread_id}      {approved, approver, note}      -> resumes the run
-    GET  /threads/{thread_id}        conversation history
-    GET  /users, /users/{id}         seed users; balances, requests, tickets and memories
+    POST /chat                       {message, thread_id?}           -> reply, or a pending approval
+    GET  /me                         the caller's balances, requests, tickets and memories
+    GET  /approvals                  requests waiting for the caller's decision (their direct reports' requests)
+    POST /approvals/{thread_id}      {approved, note}                -> resumes the run; only the employee's manager
+    GET  /threads/{thread_id}        conversation history; only the employee whose conversation it is
+    GET  /users/{id}                 the caller, or one of the caller's direct reports
+    POST /dev/token                  {user_id} -> a token; only when AUTH_MODE=dev (local runs and the demo UI)
+
+Conversations and records that aren't the caller's answer 404, as if they didn't exist, so ids can't be probed.
 """
-from __future__ import annotations
-
 import datetime as dt
+import logging
 import os
-import sqlite3
-import uuid
+import secrets
 from dataclasses import asdict
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from .db import AppDB
+from . import auth as authmod
+from . import notify as notifymod
 from .graph import HelpDesk
+
+log = logging.getLogger("helpdesk.api")
 
 
 class ChatIn(BaseModel):
-    user_id: str
     message: str = Field(min_length=1, max_length=4000)
-    thread_id: str | None = None
+    thread_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{6,64}$")
+    user_id: str | None = None  # accepted for older clients; must match the token if sent
 
 
 class DecisionIn(BaseModel):
     approved: bool
-    approver: str = Field(min_length=1, max_length=100)
-    note: str = ""
+    note: str = Field(default="", max_length=1000)
+
+
+class DevTokenIn(BaseModel):
+    user_id: str
 
 
 def build_desk() -> HelpDesk:
-    from langgraph.checkpoint.sqlite import SqliteSaver
     from .llm import GatewayLLM
     from .tools import HandbookClient
-    data = Path(os.environ.get("DATA_DIR", "data"))
-    data.mkdir(parents=True, exist_ok=True)
-    saver = SqliteSaver(sqlite3.connect(data / "checkpoints.db", check_same_thread=False))
+
     today = dt.date.fromisoformat(os.environ["TODAY"]) if os.environ.get("TODAY") else None
-    return HelpDesk(AppDB(data / "app.db"), GatewayLLM(), HandbookClient(), checkpointer=saver,
+    db, saver = build_storage()
+    return HelpDesk(db, GatewayLLM(), HandbookClient(), checkpointer=saver,
                     mode=os.environ.get("MODE", "supervisor"), route=os.environ.get("ROUTE", "smart"), today=today)
 
 
-def create_app(desk: HelpDesk | None = None) -> FastAPI:
-    desk = desk or build_desk()
+def build_storage():
+    """SQLite files in DATA_DIR locally; DynamoDB (app table + LangGraph checkpoint table) when APP_TABLE is set."""
+    if os.environ.get("APP_TABLE"):
+        from langgraph_checkpoint_aws import DynamoDBSaver
+
+        from .dynamo_store import DynamoStore
+
+        bucket = os.environ.get("CHECKPOINT_BUCKET")
+        saver = DynamoDBSaver(
+            table_name=os.environ["CHECKPOINT_TABLE"], ttl_seconds=int(os.environ.get("CHECKPOINT_TTL_S", 30 * 86400)),
+            s3_offload_config={"bucket_name": bucket, "key_prefix": "checkpoints"} if bucket else None,
+            consistent_read=True)  # an approval may resume on a different Lambda instance than the one that paused
+        return DynamoStore(os.environ["APP_TABLE"]), saver
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from .db import AppDB
+
+    data = Path(os.environ.get("DATA_DIR", "data"))
+    data.mkdir(parents=True, exist_ok=True)
+    return AppDB(data / "app.db"), SqliteSaver(sqlite3.connect(data / "checkpoints.db", check_same_thread=False))
+
+
+def create_app(desk: HelpDesk | None = None, auth=None, notifier=None) -> FastAPI:
+    if desk is None:
+        from .secrets_env import load_env_secret
+
+        logging.basicConfig(level=logging.INFO)
+        load_env_secret()  # before GatewayLLM / HandbookClient read their keys from the environment
+        desk = build_desk()
+    auth = auth or authmod.from_env()
+    notifier = notifier or notifymod.from_env()
     db = desk.db
-    app = FastAPI(title="Agent orchestration help desk", version="1.0.0")
+    app = FastAPI(title="Agent orchestration help desk", version="2.0.0")
+
+    def current_user(authorization: str | None = Header(default=None)) -> dict:
+        try:
+            ident = auth.verify(authmod.bearer(authorization))
+        except authmod.AuthError as e:
+            raise HTTPException(401, str(e), headers={"WWW-Authenticate": "Bearer"}) from e
+        me = db.user(ident.employee_id)
+        if not me:  # a valid sign-in that isn't an employee in the HR system
+            raise HTTPException(403, "signed in, but not an employee in the help desk's records")
+        return me
+
+    Me = Annotated[dict, Depends(current_user)]
+
+    def visible_user(me: dict, user_id: str) -> dict:
+        u = db.user(user_id)
+        if not u or (u["id"] != me["id"] and u.get("manager_id") != me["id"]):
+            raise HTTPException(404, "unknown user")
+        return u
+
+    def own_thread(me: dict, thread_id: str) -> None:
+        owner = desk.thread_owner(thread_id)
+        if owner is not None and owner != me["id"]:
+            raise HTTPException(404, "unknown conversation")
+
+    def after_turn(result) -> dict:
+        if result.status == "pending_approval":
+            run = db.run(result.thread_id)
+            if run and run.get("approver_id"):
+                u = db.user(run["user_id"])
+                notifier.approval_needed(run, u["name"] if u else run["user_id"])
+        return asdict(result)
 
     @app.get("/healthz")
     def healthz():
-        return {"status": "ok", "mode": desk.mode, "today": desk.today.isoformat()}
+        return {"status": "ok", "mode": desk.mode, "today": desk.today.isoformat(), "auth": auth.mode}
+
+    if auth.mode == "dev":
+        @app.post("/dev/token")
+        def dev_token(body: DevTokenIn):
+            if not db.user(body.user_id):
+                raise HTTPException(404, "unknown user")
+            return {"access_token": auth.issue(body.user_id), "token_type": "bearer"}
+
+    @app.get("/me")
+    def me_(me: Me):
+        return record(me)
 
     @app.post("/chat")
-    def chat(body: ChatIn):
-        if not db.q("SELECT id FROM users WHERE id=?", (body.user_id,)):
-            raise HTTPException(404, "unknown user")
-        tid = body.thread_id or uuid.uuid4().hex[:12]
+    def chat(body: ChatIn, me: Me):
+        if body.user_id and body.user_id != me["id"]:
+            raise HTTPException(403, "user_id does not match the signed-in user")
+        tid = body.thread_id or secrets.token_urlsafe(16)
+        own_thread(me, tid)
         try:
-            return asdict(desk.chat(body.user_id, tid, body.message))
+            return after_turn(desk.chat(me["id"], tid, body.message))
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
 
     @app.get("/approvals")
-    def approvals():
-        return db.pending_approvals()
+    def approvals(me: Me):
+        return db.pending_approvals(me["id"])
 
     @app.post("/approvals/{thread_id}")
-    def decide(thread_id: str, body: DecisionIn):
+    def decide(thread_id: str, body: DecisionIn, me: Me):
+        run = db.run(thread_id)
+        if not run or run.get("approver_id") != me["id"]:
+            if run and run["user_id"] == me["id"]:
+                raise HTTPException(403, "you can't approve your own request")
+            raise HTTPException(404, "no request of yours to decide on this conversation")
+        # Claim the decision first, so two clicks (or two approvers' tabs) can't both resume the run.
+        if not db.claim_run(thread_id, "pending_approval", "deciding"):
+            raise HTTPException(409, "this request has already been decided")
         try:
-            return asdict(desk.decide(thread_id, body.approved, body.approver, body.note))
-        except ValueError as e:
-            raise HTTPException(409, str(e)) from e
+            result = desk.decide(thread_id, body.approved, me["name"], body.note)
+        except Exception:
+            db.claim_run(thread_id, "deciding", "pending_approval")
+            raise
+        log.info("decision thread=%s approver=%s approved=%s", thread_id, me["id"], body.approved)
+        return after_turn(result)
 
     @app.get("/threads/{thread_id}")
-    def thread(thread_id: str):
-        return {"thread_id": thread_id, "messages": desk.history(thread_id)}
+    def thread(thread_id: str, me: Me):
+        if desk.thread_owner(thread_id) != me["id"]:
+            raise HTTPException(404, "unknown conversation")
+        run = db.run(thread_id) or {}
+        return {"thread_id": thread_id, "status": run.get("status"), "pending": run.get("pending"),
+                "messages": desk.history(thread_id)}
 
     @app.get("/users")
-    def users():
-        return db.q("SELECT * FROM users ORDER BY id")
+    def users(me: Me):
+        return [me, *db.reports(me["id"])]
 
     @app.get("/users/{user_id}")
-    def user(user_id: str):
-        rows = db.q("SELECT * FROM users WHERE id=?", (user_id,))
-        if not rows:
-            raise HTTPException(404, "unknown user")
-        q = lambda sql: db.q(sql, (user_id,))  # noqa: E731
-        return {**rows[0], "memories": db.memories(user_id),
-                "leave": q("SELECT id, start_date, end_date, leave_type, hours, status FROM leave_requests "
-                           "WHERE user_id=? ORDER BY id DESC"),
-                "equipment": q("SELECT id, item, status FROM equipment_requests WHERE user_id=? ORDER BY id DESC"),
-                "tickets": q("SELECT id, category, priority, summary, status FROM tickets WHERE user_id=? "
-                             "ORDER BY id DESC"),
-                "escalations": q("SELECT id, reason, status FROM escalations WHERE user_id=? ORDER BY id DESC")}
+    def user(user_id: str, me: Me):
+        return record(visible_user(me, user_id))
+
+    def record(u: dict) -> dict:
+        uid = u["id"]
+        desc = lambda rows: sorted(rows, key=lambda r: r["id"], reverse=True)  # noqa: E731
+        return {**u, "memories": db.memories(uid), "leave": desc(db.leave_requests(uid)),
+                "equipment": desc(db.equipment_requests(uid)), "tickets": desc(db.tickets(uid)),
+                "escalations": desc(db.escalations(uid)), "reports": [r["id"] for r in db.reports(uid)]}
 
     return app

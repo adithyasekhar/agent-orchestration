@@ -1,0 +1,13 @@
+line-length = 125
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E702"]   # the eval tallies a few counters on one line on purpose
+
+[lint.isort]
+known-first-party = ["orchestrator", "conftest"]
+
+[lint.per-file-ignores]
+"eval/scenarios.py" = ["E501"]   # the grading regexes are kept on one line each, as written
+"scripts/make_chart.py" = ["E741"]

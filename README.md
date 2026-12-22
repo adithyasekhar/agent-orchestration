@@ -4,13 +4,20 @@
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.3-1C3C3C)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-24%20passing-brightgreen)
+![AWS](https://img.shields.io/badge/AWS-Lambda%20%7C%20DynamoDB%20%7C%20Cognito%20%7C%20SNS-FF9900?logo=amazonwebservices&logoColor=white)
+![Terraform](https://img.shields.io/badge/Terraform-IaC-7B42BC?logo=terraform&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-56%20passing-brightgreen)
+![CI](https://github.com/adithyasekhar/agent-orchestration/actions/workflows/ci.yml/badge.svg)
 
 A staff help desk run by cooperating AI agents. A **supervisor** splits each message into tasks for three
 specialists: **HR** (leave), **IT** (tickets and equipment) and **policy** (questions answered from the staff
 handbook). Each specialist works through its task with its own tools. Anything that changes records, such as booking
 leave or ordering equipment, **pauses for a human manager to approve** and resumes when they decide, even after a
 restart.
+
+Everyone signs in. Only the employee's own manager sees and decides their requests. On AWS it runs on Lambda, with
+Cognito sign-in, DynamoDB for records and LangGraph checkpoints, and SNS email alerts to approvers
+([deploy on AWS](#deploy-on-aws-serverless)).
 
 It's the third piece of a connected set:
 - Every model call goes through my [LLM gateway](https://github.com/adithyasekhar/llm-gateway), which provides
@@ -134,10 +141,13 @@ validated. A malformed reply gets one retry, and safety limits bound everything:
    overlaps, whether the item is in the catalog. An invalid request goes straight back to the agent as an error,
    so a manager never sees a request that would fail.
 2. A valid request becomes a preview (employee, manager, hours, balance after). The graph then calls LangGraph's
-   `interrupt()`, which **pauses the run with its state checkpointed in SQLite**.
-3. The approver's decision resumes it with `Command(resume=...)`, from any process: the approvals screen, the API,
-   or after a restart. The tool re-validates when it runs, in case the balance changed while it waited.
-4. A rejection goes back to the agent with the manager's note.
+   `interrupt()`, which **pauses the run with its state checkpointed**: in SQLite locally, in DynamoDB on AWS.
+3. The request goes into the queue of **the employee's manager, and only theirs**. On AWS, that manager also gets an
+   email through SNS.
+4. The manager's decision resumes it with `Command(resume=...)`, from any process: the approvals screen, the API,
+   another Lambda instance, or after a restart. The tool re-validates when it runs, in case the balance changed while
+   it waited. The booking and the balance change are one transaction, conditional on the balance still covering it.
+5. A rejection goes back to the agent with the manager's note.
 
 | Agent | Tools |
 |---|---|
@@ -154,23 +164,59 @@ which is why "book leave for Alex" can't work, whatever the model decides.
 - **Long-term:** facts about the user stored across conversations ("works remotely from Denver"), loaded each turn,
   filtered and labelled as described above.
 
-**The mock HR/IT system** ([`orchestrator/db.py`](orchestrator/db.py)) is SQLite with three seed employees on
-different schedules: a standard 5×8, a compressed 4×10 and a part-time 3×8. That's realistic enough that "how many
-hours is Dec 21–25" has three different answers.
+**The mock HR/IT system** has three seed employees on different schedules: a standard 5×8, a compressed 4×10 and a
+part-time 3×8. That's realistic enough that "how many hours is Dec 21–25" has three different answers. Two managers
+are added to approve: Jordan Lee manages Alex and Sam, and Casey Moore manages Kim and Jordan. It has two
+implementations behind the same methods: SQLite ([`orchestrator/db.py`](orchestrator/db.py)) for local runs, tests
+and the evaluation, and DynamoDB ([`orchestrator/dynamo_store.py`](orchestrator/dynamo_store.py)) on AWS. One
+contract test suite runs against both.
+
+## Who can do what
+
+Version 1 had no authentication at all: anyone who could reach the API could chat as any employee, read any
+conversation, and approve any request under any name. Now:
+
+- **Identity comes from a token, never from the request.** Every route except `/healthz` needs
+  `Authorization: Bearer <token>` ([`orchestrator/auth.py`](orchestrator/auth.py)):
+  - On AWS, a **Cognito access token**. It's checked against the user pool's published signing keys (RS256), and
+    its issuer, expiry, `token_use` and app client must match. The Cognito username is the employee id.
+  - Locally, HS256 dev tokens from `POST /dev/token`, which exists only with `AUTH_MODE=dev`. The service refuses
+    to start in that mode on Lambda.
+- **Approval rights come from the HR records, not the token.** A request goes to the manager on file for that
+  employee:
+  - Nobody else sees it in their queue or can decide it, and an employee can't approve their own request.
+  - The approver's name on the decision is the signed-in manager's, whatever the request body says.
+  - If there's no manager on record, the tool refuses and the agent escalates to a human instead.
+- **Conversations are private.** Only their owner can read or continue them: not colleagues, not their manager.
+  Anything that isn't yours answers 404, so ids can't be probed. A manager can read their direct reports' records.
+- **One decision per request.** A conditional update claims the request before the run resumes, so a double click
+  or two open tabs can't book the leave twice. A second decision gets 409.
+- **The agents' tools act only as the signed-in user,** as before. Memories are per user, and they are written only
+  to that user.
+
+The new API tests check each of these rules ([`tests/test_api.py`](tests/test_api.py)). I also ran the full path
+once by hand with a real model: the local gateway, routing to gemma4 on Ollama. Alex asked for Monday off, and the
+HR agent validated it and sent it for approval. Sam got 404 reading or deciding it, and Alex got 403 approving it.
+Jordan approved it and the run resumed: 8 hours booked, 96 → 88. A second click got 409.
 
 ## API and UI
 
+All routes act as the signed-in user (see above).
+
 ```
-POST /chat                    {user_id, message, thread_id?}  -> reply, or {status: pending_approval, pending: preview}
-GET  /approvals               the approver's queue
-POST /approvals/{thread_id}   {approved, approver, note}      -> resumes the run, returns the reply
-GET  /threads/{thread_id}     conversation history
-GET  /users, /users/{id}      balances, requests, tickets, escalations, memories
+POST /chat                    {message, thread_id?}     -> reply, or {status: pending_approval, pending: preview}
+GET  /me                      your balances, requests, tickets, escalations, memories, direct reports
+GET  /approvals               requests from your direct reports waiting for your decision
+POST /approvals/{thread_id}   {approved, note}          -> resumes the run, returns the reply (manager only)
+GET  /threads/{thread_id}     your conversation: status, pending approval, messages
+GET  /users, /users/{id}      you and your direct reports
+POST /dev/token               {user_id} -> token        (AUTH_MODE=dev only)
 ```
 
-The Streamlit UI ([`ui/app.py`](ui/app.py)) has three tabs:
+The Streamlit UI ([`ui/app.py`](ui/app.py)) is the local demo. It signs in through `/dev/token` as whoever the
+sidebar picker says, and has three tabs:
 - **Employee chat:** each reply has a "What the agents did" panel.
-- **Approvals queue:** for the manager.
+- **Team approvals:** for a manager (sign in as Jordan or Casey).
 - **Records:** the database the agents act on.
 
 The chat reads its history back from the API, so a reply isn't lost if the page reloads mid-request. That was a bug
@@ -182,9 +228,11 @@ I hit while testing.
 
 ```bash
 pip install -r requirements-dev.txt -r requirements-ui.txt
-pytest                                           # 24 tests, no network (scripted model)
+pytest                                           # 56 tests: no network, no cloud (AWS services run on moto)
+ruff check .
 
 # Needs the LLM gateway on :8080 and the RAG service on :8000 (see the linked repos)
+export AUTH_MODE=dev DEV_AUTH_SECRET=$(python -c "import secrets; print(secrets.token_hex(32))")
 GATEWAY_API_KEY=sk-demo-research uvicorn --factory orchestrator.api:create_app --port 8100
 API_URL=http://127.0.0.1:8100 streamlit run ui/app.py
 
@@ -194,31 +242,96 @@ python scripts/make_chart.py
 ```
 
 `deploy/docker-compose.yml` runs the API and UI in containers, pointing at the gateway and RAG service on the host.
+CI builds the same image on every push and smoke-tests it with a signed-in request.
+
+## Deploy on AWS (serverless)
+
+```mermaid
+flowchart LR
+    C[Staff: CLI or app] -->|sign in| COG[Cognito user pool]
+    C -->|Bearer access token| URL[Lambda function URL]
+    URL --> L[Lambda: FastAPI + LangGraph<br/>container image from ECR]
+    L --> APP[(DynamoDB app table<br/>records, runs, approvals queue)]
+    L --> CK[(DynamoDB checkpoints<br/>+ S3 for large ones)]
+    L --> SNS[SNS topic] -->|filtered by approver| M[Manager's email]
+    L --> GW[LLM gateway] & RAG[RAG service]
+    SM[Secrets Manager<br/>gateway + RAG keys] --> L
+```
+
+Why this shape:
+- **Lambda behind a function URL.** A chat turn makes several model calls and can outlast API Gateway's default
+  29-second integration timeout. The function scales to zero between conversations.
+- **DynamoDB for the agents' state.** LangGraph's DynamoDB checkpointer (`langgraph-checkpoint-aws`) keeps paused
+  runs with strongly consistent reads, so an approval can resume on a different Lambda instance from the one that
+  paused. Checkpoints expire after 30 days through DynamoDB TTL and an S3 lifecycle rule.
+  - The app table is a single-table design: one partition per employee, plus a sparse index that holds only pending
+    requests, so a manager's queue is one query.
+  - Booking leave is a `TransactWriteItems`: the balance decrement is conditional on the balance still covering it.
+    The tests race two bookings against one balance, on SQLite and on DynamoDB.
+- **Cognito for sign-in:** admin-created users only, with optional TOTP MFA. The API accepts only this pool's
+  access tokens for this app client.
+- **Secrets Manager** holds the gateway and RAG keys. They're read at startup, and only those two names are
+  accepted, so the secret can't change how the service authenticates.
+- **The IAM role is scoped:** it can read and write its two tables, the checkpoint prefix in its bucket, its one
+  secret and its one topic, and nothing else.
+
+```powershell
+aws login                                             # any AWS credentials; check: aws sts get-caller-identity
+copy deploy\terraform\terraform.tfvars.example deploy\terraform\terraform.tfvars   # set gateway_url, rag_url
+.\scripts\deploy.ps1                                   # infrastructure, image push, then the function
+python scripts/set_service_keys.py --secret-arn <output> --region us-east-2    # prompts, no echo
+python scripts/add_staff.py --user-pool <output> --region us-east-2 --user u-jordan --email <their email>
+$env:HD_TOKEN = python scripts/sign_in.py --client-id <output> --region us-east-2 --user u-jordan
+curl.exe -s -H "Authorization: Bearer $env:HD_TOKEN" <function url>approvals
+.\scripts\destroy.ps1                                  # removes everything, data included
+```
+
+Cognito emails each person a temporary password, which they replace at first sign-in. The scripts never see a
+password.
+
+**Cost (approximate, us-east-2, light use):**
+- **Idle:** about $0.45 a month, mostly the Secrets Manager secret ($0.40). Lambda, DynamoDB on-demand, S3, SNS
+  email and Cognito Lite (under its free tier of active users) cost nothing or cents while idle.
+- **Per 1,000 chat turns:** about $0.17 of Lambda (1 GB, around 10 s each, mostly waiting on the model) and a few
+  cents of DynamoDB. The model calls are billed through the gateway. At the evaluation's rates that's about $3 per
+  1,000 turns, so the model dominates.
 
 ## Limitations
 
 - **Small, self-written evaluation:** 27 scenarios, one run per mode, and the model isn't fully deterministic even at
   temperature 0. Treat differences of one or two scenarios as noise.
-- **Approvers aren't authenticated.** Anyone who can reach the API can approve, under any name. A real deployment
-  needs sign-in, and a check that the approver is the employee's manager. The API has no auth at all.
+- **The manager hierarchy is one level, from the HR records:** no delegation, no approval chains, no
+  out-of-office cover. Someone with no manager on file can't get approvals at all and is escalated to a human.
+- **The AWS deployment hasn't been applied to a real account yet.** CI checks it with `terraform validate`, and the
+  AWS parts of the code run in the tests on moto, a local AWS emulator. The checkpointer, the transaction, the SNS
+  filter and the secret loading are all covered there, but moto isn't AWS.
+- **Dev tokens are for local demos only.** `POST /dev/token` mints a token for anyone. It's off unless
+  `AUTH_MODE=dev`, and refused on Lambda.
 - **The claim check is a regex heuristic** over sentences, with hedges and negations skipped. It covers escalations,
   tickets and bookings, not every possible claim.
 - **Models:** the gateway's `smart` route served Llama 4 Maverick on Databricks for every call. Claude on Bedrock is
   configured first in that route but wasn't available on the account during these runs.
-- **Not run:** the Docker setup. There's no Docker on the development machine. Everything else was run for real,
-  including the UI shown above.
+- **Not run locally:** the Docker image. There's no Docker on the development machine, so CI builds and
+  smoke-tests it instead. The UI screenshots above are from version 1, before sign-in was added.
 
 ## Project layout
 
 ```
 orchestrator/
-  graph.py    LangGraph: supervisor, specialists, approval interrupt, claim check, memory guard
-  tools.py    the 11 tools, validation, schedules and holidays, RAG client
-  db.py       SQLite: mock HR/IT records, memories, approval queue
-  llm.py      gateway client with JSON parsing and one retry
-  api.py      FastAPI service
-ui/app.py     Streamlit UI
-eval/         scenarios and the runner
-results/      evaluation runs, summary, chart, screenshots
-tests/        24 tests with a scripted model
+  graph.py         LangGraph: supervisor, specialists, approval interrupt, claim check, memory guard
+  tools.py         the 11 tools, validation, schedules and holidays, RAG client
+  db.py            SQLite store: mock HR/IT records, memories, runs and approval queue
+  dynamo_store.py  the same store on DynamoDB (single table, sparse index, transactional bookings)
+  auth.py          Cognito access-token and dev-token verification
+  notify.py        SNS approval alerts, filtered per approver
+  secrets_env.py   gateway and RAG keys from Secrets Manager
+  llm.py           gateway client with JSON parsing and one retry
+  api.py           FastAPI service: authentication, ownership and approver checks
+ui/app.py          Streamlit UI (local demo, dev sign-in)
+deploy/terraform/  ECR, DynamoDB, S3, Cognito, SNS, Secrets Manager, Lambda + function URL
+scripts/           deploy / destroy, add_staff, sign_in, set_service_keys, make_chart
+eval/              scenarios and the runner
+results/           evaluation runs, summary, chart, screenshots
+tests/             56 tests: scripted model; DynamoDB, SNS and Secrets Manager on moto
+.github/workflows/ ruff + pytest, terraform fmt/validate, Docker build and smoke test
 ```

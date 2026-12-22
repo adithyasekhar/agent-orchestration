@@ -7,6 +7,9 @@ services:
       GATEWAY_URL: http://host.docker.internal:8080
       GATEWAY_API_KEY: ${GATEWAY_API_KEY}
       RAG_URL: http://host.docker.internal:8000
+      RAG_API_KEY: ${RAG_API_KEY:-}
+      AUTH_MODE: dev            # the demo UI signs in through POST /dev/token; never expose this API publicly
+      DEV_AUTH_SECRET: ${DEV_AUTH_SECRET:?set DEV_AUTH_SECRET to 32+ random characters}
     volumes: ["helpdesk-data:/data"]
     ports: ["8100:8100"]
     extra_hosts: ["host.docker.internal:host-gateway"]

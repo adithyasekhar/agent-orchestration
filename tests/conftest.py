@@ -5,7 +5,7 @@ import pytest
 
 from orchestrator.db import AppDB
 from orchestrator.graph import HelpDesk
-from orchestrator.llm import LLMError, Reply
+from orchestrator.llm import Reply
 
 TODAY = dt.date(2026, 12, 16)  # a Wednesday
 
